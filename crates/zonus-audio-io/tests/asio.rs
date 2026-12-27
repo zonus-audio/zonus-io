@@ -1,12 +1,12 @@
 //! ASIO against the drivers installed on this machine: the list, the first driver run duplex at its
-//! own buffer size, stop and start, one stream at a time, and the configurations every backend
-//! refuses. Each test says so and passes where the machine has no driver (a CI runner, or a
+//! own buffer size, stop and start, a device opened once, every driver at once, and the
+//! configurations every backend refuses. Each test says so and passes where the machine has no driver (a CI runner, or a
 //! development machine without an audio interface).
 #![cfg(target_os = "windows")]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use zonus_audio_io::AsioBackend;
 use zonus_io_api::{
@@ -58,6 +58,12 @@ impl AudioCallback for Counter {
     }
 }
 
+/// Held by each test that opens a device: a device opens once, and the tests share the process.
+fn devices_to_myself() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn first_driver() -> Option<DeviceInfo> {
     let d = AsioBackend::new()
         .devices()
@@ -81,6 +87,7 @@ fn config_for(d: &DeviceInfo) -> StreamConfig {
 
 #[test]
 fn the_installed_drivers_are_listed() {
+    let _turn = devices_to_myself();
     let list = AsioBackend::new().devices().expect("the driver list");
     for d in &list {
         println!(
@@ -110,6 +117,7 @@ fn the_installed_drivers_are_listed() {
 
 #[test]
 fn the_first_driver_runs_duplex_stops_and_starts_again() {
+    let _turn = devices_to_myself();
     let Some(d) = first_driver() else { return };
     let tally = Arc::new(Tally::default());
     let backend = AsioBackend::new();
@@ -129,7 +137,7 @@ fn the_first_driver_runs_duplex_stops_and_starts_again() {
     // While it is open, the list still has it, as opened.
     let listed = backend.devices().expect("the list while open");
     assert!(listed.iter().any(|l| l.id == d.id));
-    // And a second stream is refused.
+    // And a second stream on it is refused.
     let second = backend.open(&d.id, &config, Box::new(Counter(Arc::default(), 0.0, 1.0)));
     assert!(
         matches!(second, Err(IoError::Busy(_))),
@@ -163,8 +171,71 @@ fn the_first_driver_runs_duplex_stops_and_starts_again() {
     assert!(again.is_ok(), "{:?}", again.err());
 }
 
+/// Needs two drivers with a device each. A driver that does not open beside the others (two of them
+/// over the same hardware, say) is named and left out.
+#[test]
+fn several_drivers_run_at_once() {
+    let _turn = devices_to_myself();
+    let backend = AsioBackend::new();
+    let mut open = Vec::new();
+    for d in backend.devices().expect("the driver list") {
+        let tally = Arc::new(Tally::default());
+        let callback = Box::new(Counter(tally.clone(), 0.0, 48_000.0));
+        match backend.open(&d.id, &config_for(&d), callback) {
+            Ok(stream) => open.push((d, stream, tally)),
+            Err(e) => eprintln!("left out: {}: {e}", d.name),
+        }
+    }
+    if open.len() < 2 {
+        eprintln!("skipped: {} ASIO driver(s) opened, two needed", open.len());
+        return;
+    }
+    let listed = backend.devices().expect("the list while open");
+    for (d, _, _) in &open {
+        assert!(listed.iter().any(|l| l.id == d.id), "{}", d.name);
+    }
+
+    for (d, stream, _) in &mut open {
+        stream.start().unwrap_or_else(|e| panic!("{}: {e}", d.name));
+    }
+    let frames = |t: &Tally| t.frames.load(Ordering::Relaxed);
+    // How long each device took to get going is left out of the count.
+    std::thread::sleep(Duration::from_millis(500));
+    let before: Vec<u64> = open.iter().map(|(_, _, t)| frames(t)).collect();
+    let began = Instant::now();
+    std::thread::sleep(Duration::from_secs(1));
+    for ((d, stream, tally), before) in open.iter().zip(before) {
+        let ran = (frames(tally) - before) as f64;
+        let expected = began.elapsed().as_secs_f64() * f64::from(stream.config().sample_rate);
+        println!("{}: {ran} frames, {expected:.0} expected", d.name);
+        // Its own blocks at its own rate: another device's would change the count or the size.
+        let block = f64::from(stream.config().max_frames);
+        assert!(
+            (ran - expected).abs() <= expected * 0.1 + 2.0 * block,
+            "{}: {ran} frames, {expected:.0} expected",
+            d.name
+        );
+        assert!(!tally.wrong_size.load(Ordering::Relaxed), "{}", d.name);
+    }
+
+    // Closing one leaves the others running.
+    let (closed, stream, _) = open.remove(0);
+    drop(stream);
+    let before: Vec<u64> = open.iter().map(|(_, _, t)| frames(t)).collect();
+    std::thread::sleep(Duration::from_millis(500));
+    for ((d, _, tally), before) in open.iter().zip(before) {
+        assert!(
+            frames(tally) > before,
+            "{} stopped with {}",
+            d.name,
+            closed.name
+        );
+    }
+}
+
 #[test]
 fn configurations_out_of_range_are_refused() {
+    let _turn = devices_to_myself();
     let Some(d) = first_driver() else { return };
     let backend = AsioBackend::new();
     let base = config_for(&d);

@@ -2,23 +2,25 @@
 //! `third_party/asio`.
 //!
 //! Every installed driver (`HKLM\SOFTWARE\ASIO`) is a device, its id the driver's CLSID. Listing
-//! loads each driver in turn on a short-lived thread of its own, except the one a stream has open,
-//! which is reported as it was opened. One ASIO stream is open at a time. ASIO has no hot-plug
-//! notification; a driver that loses its device asks for a reset, which the stream answers (see
-//! [`stream`]).
+//! loads each driver in turn on a short-lived thread of its own, except those a stream has open,
+//! which are reported as they were opened. Several devices can be open at once, each with a driver
+//! of its own and each once (see [`engine`]); two interfaces behind one driver are one device, as
+//! that driver presents them. ASIO has no hot-plug notification; a driver that loses its device
+//! asks for a reset, which the stream answers (see [`stream`]).
 //!
 //! # Measured
 //!
 //! FlexASIO 1.10b (an ASIO driver over WASAPI) on the development machine's Realtek endpoints:
 //! listed with 2 in, 2 out, the standard rates and buffers 441 to 44100; duplex at 44.1 kHz and
 //! 882 frames, ~19 000 frames in 500 ms in both rounds of stop and start, blocks always whole.
-//! Not yet with a hardware interface's own driver.
+//! Not yet with a hardware interface's own driver, nor with two drivers at once.
 
 // ASIO's constants keep the SDK's names, and are matched as patterns.
 #![allow(non_upper_case_globals)]
 
 mod convert;
 mod driver;
+mod engine;
 mod stream;
 mod sys;
 
@@ -36,15 +38,12 @@ use driver::{Apartment, Driver, Window};
 
 /// Every installed driver that loads, as a device.
 fn device_infos() -> Vec<DeviceInfo> {
-    let open = stream::OPEN
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
+    let open = engine::open_devices();
     let _apartment = Apartment::enter();
     let window = Window::new();
     let mut list = Vec::new();
     for entry in driver::installed() {
-        if let Some(info) = open.as_ref().filter(|i| i.id.0 == entry.clsid) {
+        if let Some(info) = open.iter().find(|i| i.id.0 == entry.clsid) {
             list.push(info.clone());
             continue;
         }
