@@ -1,0 +1,47 @@
+# The Windows backends, which the development machines cannot run. The runner has no MIDI port and no
+# audio interface: the tests that need one are ignored or say that they skipped.
+name: Windows
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      # Windows runners turn line ends into CRLF otherwise.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The version Zonus is built with (its rs/rust-toolchain.toml).
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.93.1 --profile minimal --component clippy
+          rustup default 1.93.1
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --workspace --no-fail-fast -- --nocapture

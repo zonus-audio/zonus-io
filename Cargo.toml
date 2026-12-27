@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["crates/zonus-io-api", "crates/zonus-audio-io", "crates/zonus-midi-io"]
+
+[workspace.package]
+edition = "2024"
+version = "0.11.1"
+publish = false
+repository = "https://github.com/zonus-audio/zonus-io"
